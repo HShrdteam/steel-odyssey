@@ -1,26 +1,33 @@
 import './firebase.js';   // Firebase 초기화 및 window.storage 등록
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 
 /* ============================================================
    Steel Odyssey Game Manager  ·  화폐 단위: HB
-   Game 1 (1~9회기 점수 + 10회기 연습) / Game 2 (11~19) / Game 3 (20~28)
+   Game 1 (10회기 점수 + 이익 연습) / Game 2 (11~19) / Game 3 (20~28)
+
+   [저장 구조 v3 — 동시 사용 안전]
+   - sog2-meta                          : 차수/조/회사/관리자PIN (공통 설정)
+   - sog3-rec-{차수id}-{조}-{회사}-{회기} : 회사별·회기별 입력 기록 (개별 문서)
+   - sog3-price-{차수id}-{회기}          : 회기별 이익단가표 (차수 공용)
+   여러 학습자가 동시에 저장해도 서로 다른 문서를 쓰므로 덮어쓰기가 없음.
+   입력은 화면(임시)에서만 바뀌고 '저장' 버튼을 눌러야 DB에 기록됨.
    ============================================================ */
 
-/* ---------- 설비(공정) 정의 : 원본 요구사항 기준 ---------- */
+/* ---------- 설비(공정) 정의 ---------- */
 const G1_EAF = ["철근", "형강", "특수강"];   // 전기로 공정
 const G1_BF = ["후판", "열연", "냉연"];      // 고로 공정
 
-// Game 2 입력 항목
+// Game 2 입력 항목 (11~19회기 · 1단위 증감)
 const G2_ITEMS = [
-  { k: "rebar",   label: "철근/형강",        step: 1 / 3, grp: "전기로" },
-  { k: "special", label: "특수강",           step: 1 / 3, grp: "전기로" },
-  { k: "plate",   label: "후판/열연",        step: 1 / 4, grp: "고로" },
-  { k: "cold",    label: "냉연",             step: 1 / 4, grp: "고로" },
+  { k: "rebar",   label: "철근/형강",        step: 1, grp: "전기로" },
+  { k: "special", label: "특수강",           step: 1, grp: "전기로" },
+  { k: "plate",   label: "후판/열연",        step: 1, grp: "고로" },
+  { k: "cold",    label: "냉연",             step: 1, grp: "고로" },
   { k: "complex", label: "복합프로세스(냉연)", step: 1 },
   { k: "hyarc",   label: "Hy-Arc",           step: 1 },
 ];
 
-// Game 3 입력 항목
+// Game 3 입력 항목 (20~28회기 · 전기로 ⅓, 고로 ¼ 증감)
 const G3_ITEMS = [
   { k: "rebar",   label: "철근/형강",        step: 1 / 3, grp: "전기로" },
   { k: "special", label: "특수강",           step: 1 / 3, grp: "전기로" },
@@ -35,11 +42,11 @@ const G3_ITEMS = [
   { k: "h2C",     label: "H2-DRI-EAF(냉연)",  step: 1 },
 ];
 
-// 10회기 기준 이익단가표 (요구사항 6-6) — 값이 없는 항목은 0으로 두고 직접 입력
+// 10회기 기준 이익단가표 — 값이 없는 항목은 0으로 두고 직접 입력
 const DEFAULT_PRICE = { rebar: 1, special: 2, plate: 4, cold: 5, complex: 0, hyarc: 0, hyP: 0, hyH: 0, hyC: 0, h2P: 0, h2H: 0, h2C: 0 };
 const ZERO_PRICE = Object.fromEntries(Object.keys(DEFAULT_PRICE).map((k) => [k, 0]));
 
-// 탄소배출권 상수 (요구사항 7-7) — 회기 구간별 자동 적용
+// 탄소배출권 상수 — 회기 구간별 자동 적용
 function carbonConst(turn) {
   if (turn >= 26) return { alloc: 8, price: 2 };
   if (turn >= 23) return { alloc: 15, price: 2 };
@@ -59,7 +66,6 @@ const uid = () => Math.random().toString(36).slice(2, 8);
 const clone = (o) => JSON.parse(JSON.stringify(o));
 
 /* ---------- 숫자 표시 ---------- */
-// 수량: 1/3, 1/4 단위를 분수로 보기 좋게 (예: 1⅓)
 function fq(v) {
   if (v == null) return "0";
   const t = Math.round(v * 12);
@@ -69,19 +75,17 @@ function fq(v) {
   if (w === 0 && fr) return (v < 0 ? "-" : "") + fr;
   return String(w) + fr;
 }
-// 금액(HB): 소수점 정리
 const hb = (v) => String(Math.round(v * 100) / 100);
 
 /* ---------- 계산 로직 ---------- */
 function calcG1(g1) {
   const built = [...g1.eafB, ...g1.bfB].reduce((a, b) => a + b, 0);
   const oper = [...g1.eafO, ...g1.bfO].reduce((a, b) => a + b, 0);
-  const eafPf = g1.eafB.every((n) => n >= 1);  // 전 공정 '건설' 시 포트폴리오
+  const eafPf = g1.eafB.every((n) => n >= 1);
   const bfPf = g1.bfB.every((n) => n >= 1);
   const bonus = (eafPf ? 4 : 0) + (bfPf ? 4 : 0);
   return { built, oper, eafPf, bfPf, bonus, total: built + oper + bonus };
 }
-// Game 2 (10회기 연습 포함) : A = Σ(갯수×단가) + 미국법인×10(16회기~), B = 대출×2
 function calcG2(rec, price, turn) {
   const p = {};
   let sum = 0;
@@ -91,7 +95,6 @@ function calcG2(rec, price, turn) {
   const A = sum + usP, B = rec.loan * 2;
   return { p, usP, usOk, A, B, total: A - B };
 }
-// Game 3 : 탄소배출권 = {무상할당 − 고로공정(후판/열연+냉연)×8} × 거래액
 function calcG3(rec, price, turn) {
   const p = {};
   let sum = 0;
@@ -110,11 +113,9 @@ function calcG3(rec, price, turn) {
   const B = fine + interest;
   return { p, usP, cc, bfCnt, carbonRaw, carbonIncome, fine, exportP, rndP, etc, interest, A, B, total: A - B };
 }
-// 회기별 결과값 (누적/순위용) — 10회기는 연습이므로 누적 제외
 function turnValue(rec, price, turn) {
   if (!rec) return null;
-  if (turn <= 9) return calcG1(rec.g1).total;
-  if (turn === 10) return null;
+  if (turn === 10) return null;          // 10회기: 연습 (누적 제외)
   if (turn <= 19) return calcG2(rec, price, turn).total;
   return calcG3(rec, price, turn).total;
 }
@@ -153,24 +154,59 @@ function HB({ v, sign }) {
 /* ============================================================ */
 export default function App() {
   const [meta, setMeta] = useState(null);
-  const [store, setStore] = useState({ records: {}, prices: {} }); // 현재 차수 데이터
+  const [records, setRecords] = useState({});   // { "조-회사|회기": rec }  (저장된 것만)
+  const [prices, setPrices] = useState({});     // { 회기: 단가표 }
+  const [draft, setDraft] = useState(emptyRec()); // 현재 입력 중 (저장 전 임시)
+  const [dirty, setDirty] = useState(false);    // 저장 안 된 변경 있음
   const [sid, setSid] = useState(null);
   const [team, setTeam] = useState(0);
   const [comp, setComp] = useState(0);
   const [tab, setTab] = useState("g1");
-  const [turn, setTurn] = useState(1);
+  const [turn, setTurn] = useState(10);
   const [view, setView] = useState("input");
   const [showPrice, setShowPrice] = useState(false);
   const [rankTurn, setRankTurn] = useState(11);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [toast, setToast] = useState("");
-  const [admin, setAdmin] = useState(false);      // 관리자 모드 잠금 해제 여부
+  const [admin, setAdmin] = useState(false);
   const [pinInput, setPinInput] = useState("");
-  const [renaming, setRenaming] = useState(false); // 회사명 변경 입력창 표시
+  const [renaming, setRenaming] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
-  const [confirmDel, setConfirmDel] = useState(false); // 차수 삭제 확인 단계
+  const [confirmDel, setConfirmDel] = useState(false);
+  const idRef = useRef("");
 
-  /* ---------- 저장소 ---------- */
+  const flash = (m) => { setToast(m); setTimeout(() => setToast(""), 2200); };
+
+  /* ---------- 데이터 새로고침 (records + prices + meta) ---------- */
+  const refreshData = useCallback(async (targetSid) => {
+    const s = targetSid || sid;
+    if (!s) return;
+    setRefreshing(true);
+    try {
+      try {
+        const r = await window.storage.get("sog2-meta");
+        if (r) { const m = JSON.parse(r.value); if (!m.adminPin) m.adminPin = "0000"; setMeta(m); }
+      } catch (e) { /* meta 없음 */ }
+      const all = await window.storage.getAll("sog3-");
+      const recPrefix = "sog3-rec-" + s + "-", prPrefix = "sog3-price-" + s + "-";
+      const recs = {}, prs = {};
+      Object.entries(all).forEach(([k, v]) => {
+        try {
+          if (k.startsWith(recPrefix)) {
+            const parts = k.slice(recPrefix.length).split("-");  // [조, 회사, 회기]
+            if (parts.length === 3) recs[parts[0] + "-" + parts[1] + "|" + parts[2]] = JSON.parse(v);
+          } else if (k.startsWith(prPrefix)) {
+            prs[k.slice(prPrefix.length)] = JSON.parse(v);
+          }
+        } catch (e) { /* 손상 데이터 무시 */ }
+      });
+      setRecords(recs); setPrices(prs);
+    } catch (e) { console.error(e); }
+    setRefreshing(false);
+  }, [sid]);
+
+  /* ---------- 최초 로드 ---------- */
   useEffect(() => {
     (async () => {
       let m = null;
@@ -182,133 +218,213 @@ export default function App() {
             teams: [1, 2, 3, 4].map((n) => ({ name: n + "조", companies: ["A사", "B사", "C사", "D사"] })),
           }],
         };
+        try { await window.storage.set("sog2-meta", JSON.stringify(m)); } catch (e) { }
       }
       if (!m.adminPin) m.adminPin = "0000";
-      setMeta(m); setSid(m.sessions[0].id); setLoading(false);
-    })();
-  }, []);
-  useEffect(() => {
-    if (!sid) return;
-    (async () => {
-      let d = { records: {}, prices: {} };
-      try { const r = await window.storage.get("sog2-data-" + sid); if (r) d = JSON.parse(r.value); } catch (e) { }
-      setStore({ records: d.records || {}, prices: d.prices || {} });
-      setTeam(0); setComp(0);
-    })();
-  }, [sid]);
+      setMeta(m);
 
-  const saveMeta = useCallback(async (m) => {
-    setMeta(m);
-    try { await window.storage.set("sog2-meta", JSON.stringify(m)); } catch (e) { console.error(e); }
+      // 이 기기에서 마지막으로 보던 차수/조/회사 복원
+      let s = m.sessions[0].id, t = 0, c = 0;
+      try {
+        const sel = JSON.parse(localStorage.getItem("sog-sel") || "null");
+        if (sel && m.sessions.some((x) => x.id === sel.sid)) {
+          s = sel.sid;
+          const ses = m.sessions.find((x) => x.id === s);
+          t = Math.min(sel.team || 0, ses.teams.length - 1);
+          c = Math.min(sel.comp || 0, (ses.teams[t]?.companies.length || 1) - 1);
+        }
+      } catch (e) { }
+      setSid(s); setTeam(t); setComp(c);
+
+      // 새로고침해도 관리자/탭 상태 유지 (이 브라우저 탭에 한해)
+      if (sessionStorage.getItem("sog-admin") === "1") setAdmin(true);
+      const savedTab = sessionStorage.getItem("sog-tab");
+      if (savedTab) {
+        setTab(savedTab);
+        if (savedTab === "g2") setTurn(11);
+        else if (savedTab === "g3") setTurn(20);
+        else setTurn(10);
+      }
+
+      await refreshData(s);
+      setLoading(false);
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const saveStore = useCallback(async (d) => {
-    setStore(d);
-    try { await window.storage.set("sog2-data-" + sid, JSON.stringify(d)); } catch (e) { console.error(e); }
-  }, [sid]);
-  const flash = (m) => { setToast(m); setTimeout(() => setToast(""), 1800); };
+
+  // 차수 변경 시 데이터 다시 로드
+  useEffect(() => { if (sid && !loading) refreshData(sid); }, [sid]); // eslint-disable-line
+
+  // 선택 상태를 이 기기에 기억 (다음 접속 시 같은 회사로)
+  useEffect(() => {
+    if (sid) try { localStorage.setItem("sog-sel", JSON.stringify({ sid, team, comp })); } catch (e) { }
+  }, [sid, team, comp]);
+
+  /* ---------- 입력 대상(회사·회기)이 바뀌면 임시 입력값 동기화 ---------- */
+  const ck = team + "-" + comp;
+  const rkey = (t) => ck + "|" + t;
+  const identity = sid + "|" + ck + "|" + turn;
+  useEffect(() => {
+    if (idRef.current !== identity) {
+      idRef.current = identity;
+      setDraft(records[rkey(turn)] ? clone(records[rkey(turn)]) : emptyRec());
+      setDirty(false);
+    } else if (!dirty) {
+      // 새로고침으로 records가 갱신됐고, 미저장 변경이 없으면 최신값 반영
+      setDraft(records[rkey(turn)] ? clone(records[rkey(turn)]) : emptyRec());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [identity, records]);
 
   if (loading || !meta) return <div className="shell"><style>{CSS}</style><div className="loading">저장된 데이터를 불러오는 중…</div></div>;
 
   const session = meta.sessions.find((s) => s.id === sid) || meta.sessions[0];
   const teams = session.teams;
   const companies = teams[team]?.companies || [];
-  const ck = team + "-" + comp;                       // 회사 키
-  const rkey = (t) => ck + "|" + t;
-  const rec = store.records[rkey(turn)] || emptyRec();
-  const priceLoaded = (t) => t <= 10 || !!store.prices[t];   // 단가표가 '열린' 회기인지
+
+  const priceLoaded = (t) => t <= 10 || !!prices[t];
   const priceOf = (t) => t <= 10
-    ? { ...DEFAULT_PRICE, ...(store.prices[t] || {}) }        // 10회기: 기준 단가표 공개
-    : { ...ZERO_PRICE, ...(store.prices[t] || {}) };          // 이후: 열기 전까지 0으로 계산
+    ? { ...DEFAULT_PRICE, ...(prices[t] || {}) }
+    : { ...ZERO_PRICE, ...(prices[t] || {}) };
   const price = priceOf(turn);
 
-  /* ---------- 데이터 조작 ---------- */
-  const updateRec = (patch) => saveStore({ ...store, records: { ...store.records, [rkey(turn)]: { ...clone(rec), ...patch } } });
-  const updateQ = (k, v) => updateRec({ q: { ...rec.q, [k]: v } });
-  const updateG1 = (field, i, v) => {
-    const g1 = clone(rec.g1); g1[field][i] = v;
-    // 가동 수는 건설 수를 넘지 않도록 자동 보정
-    if (field === "eafB" && g1.eafO[i] > v) g1.eafO[i] = v;
-    if (field === "bfB" && g1.bfO[i] > v) g1.bfO[i] = v;
-    updateRec({ g1 });
+  /* ---------- 공통 설정(meta) 안전 수정: 항상 최신값을 다시 읽고 반영 ---------- */
+  const mutateMeta = async (mutator, doneMsg) => {
+    let fresh = meta;
+    try { const r = await window.storage.get("sog2-meta"); if (r) fresh = JSON.parse(r.value); } catch (e) { }
+    if (!fresh.adminPin) fresh.adminPin = "0000";
+    const next = mutator(clone(fresh));
+    if (!next) return null;
+    setMeta(next);
+    try { await window.storage.set("sog2-meta", JSON.stringify(next)); } catch (e) { console.error(e); flash("설정 저장에 실패했어요. 네트워크를 확인해 주세요"); return null; }
+    if (doneMsg) flash(doneMsg);
+    return next;
   };
-  const updatePrice = (k, v) => saveStore({ ...store, prices: { ...store.prices, [turn]: { ...price, [k]: v } } });
+
+  /* ---------- 임시 입력(draft) 수정 — DB에는 '저장' 버튼으로만 기록 ---------- */
+  const editDraft = (patch) => { setDraft({ ...clone(draft), ...patch }); setDirty(true); };
+  const editQ = (k, v) => { const d = clone(draft); d.q[k] = v; setDraft(d); setDirty(true); };
+  const editG1 = (field, i, v) => {
+    const d = clone(draft); d.g1[field][i] = v;
+    if (field === "eafB" && d.g1.eafO[i] > v) d.g1.eafO[i] = v;
+    if (field === "bfB" && d.g1.bfO[i] > v) d.g1.bfO[i] = v;
+    setDraft(d); setDirty(true);
+  };
+
+  /* ---------- 저장/불러오기 ---------- */
+  const commitTurn = async () => {
+    const k = rkey(turn);
+    setRecords({ ...records, [k]: clone(draft) });
+    setDirty(false);
+    try {
+      await window.storage.set("sog3-rec-" + sid + "-" + ck + "-" + turn, JSON.stringify(draft));
+      flash(turn + "회기 · " + teams[team].name + " " + companies[comp] + " 저장 완료 ✓");
+    } catch (e) {
+      console.error(e); setDirty(true);
+      flash("저장에 실패했어요. 인터넷 연결을 확인하고 다시 눌러주세요");
+    }
+  };
+  const copyPrevTurn = () => {
+    const prev = records[rkey(turn - 1)];
+    if (!prev) { flash((turn - 1) + "회기에 저장된 데이터가 없어요"); return; }
+    setDraft(clone(prev)); setDirty(true);
+    if (!prices[turn] && turn > 11) {
+      const row = priceOf(turn - 1);
+      setPrices({ ...prices, [turn]: row });
+      window.storage.set("sog3-price-" + sid + "-" + turn, JSON.stringify(row)).catch(() => { });
+    }
+    flash((turn - 1) + "회기 데이터를 불러왔어요. 수정 후 반드시 '저장'을 눌러주세요");
+  };
+
+  /* ---------- 이익단가표 (차수 공용 · 즉시 저장) ---------- */
+  const savePriceRow = (row) => {
+    setPrices({ ...prices, [turn]: row });
+    window.storage.set("sog3-price-" + sid + "-" + turn, JSON.stringify(row))
+      .catch(() => flash("단가 저장에 실패했어요. 네트워크를 확인해 주세요"));
+  };
+  const updatePrice = (k, v) => savePriceRow({ ...price, [k]: v });
   const copyPrevPrice = () => {
     if (turn <= 10) return;
     if (!priceLoaded(turn - 1)) { flash((turn - 1) + "회기 단가표가 아직 열리지 않았어요. 이전 회기부터 진행해 주세요"); return; }
-    saveStore({ ...store, prices: { ...store.prices, [turn]: priceOf(turn - 1) } });
+    savePriceRow(priceOf(turn - 1));
     flash((turn - 1) + "회기 이익단가표를 불러왔어요. 바뀐 단가만 수정하세요");
   };
-  const startBlankPrice = () => {
-    saveStore({ ...store, prices: { ...store.prices, [turn]: { ...ZERO_PRICE } } });
-    flash(turn + "회기 단가표를 열었어요. 단가를 직접 입력하세요");
-  };
-  const copyPrevTurn = () => {
-    const prev = store.records[rkey(turn - 1)];
-    if (!prev) { flash((turn - 1) + "회기에 저장된 데이터가 없어요"); return; }
-    const next = { ...store, records: { ...store.records, [rkey(turn)]: clone(prev) } };
-    if (!store.prices[turn] && turn > 11) next.prices = { ...store.prices, [turn]: priceOf(turn - 1) };
-    saveStore(next);
-    flash((turn - 1) + "회기 데이터를 불러왔어요. 바뀐 부분만 수정하세요");
-  };
-  const commitTurn = () => {
-    saveStore({ ...store, records: { ...store.records, [rkey(turn)]: clone(rec) } });
-    flash(turn + "회기 · " + teams[team].name + " " + companies[comp] + " 저장 완료 ✓");
-  };
+  const startBlankPrice = () => { savePriceRow({ ...ZERO_PRICE }); flash(turn + "회기 단가표를 열었어요. 단가를 직접 입력하세요"); };
 
+  /* ---------- 탭/차수/조 ---------- */
   const setTabGo = (t) => {
     setTab(t); setView("input");
+    try { sessionStorage.setItem("sog-tab", t); } catch (e) { }
     if (t === "g1") setTurn(10);
     if (t === "g2" && (turn < 11 || turn > 19)) setTurn(11);
     if (t === "g3" && (turn < 20 || turn > 28)) setTurn(20);
+    if (t === "rank" || t === "adm") refreshData();   // 순위/관리자 진입 시 최신 데이터 로드
   };
-  const addSession = () => {
-    const s = { id: uid(), name: (meta.sessions.length + 1) + "차수", teams: [1, 2, 3, 4].map((n) => ({ name: n + "조", companies: ["A사", "B사", "C사", "D사"] })) };
-    saveMeta({ ...meta, sessions: [...meta.sessions, s] }); setSid(s.id);
+  const setAdminState = (v) => {
+    setAdmin(v);
+    try { v ? sessionStorage.setItem("sog-admin", "1") : sessionStorage.removeItem("sog-admin"); } catch (e) { }
+  };
+  const addSession = async () => {
+    const s = { id: uid(), name: "", teams: [1, 2, 3, 4].map((n) => ({ name: n + "조", companies: ["A사", "B사", "C사", "D사"] })) };
+    const next = await mutateMeta((m) => { s.name = (m.sessions.length + 1) + "차수"; m.sessions.push(s); return m; }, "새 차수를 만들었어요");
+    if (next) setSid(s.id);
   };
   const deleteSession = async () => {
     const delId = sid, delName = session.name;
-    let remain = meta.sessions.filter((s) => s.id !== delId);
-    let msg = "'" + delName + "'와 해당 차수의 모든 기록을 삭제했어요";
-    if (remain.length === 0) {
-      // 마지막 차수를 삭제한 경우: 빈 새 차수를 자동으로 만들어 초기 상태로
-      remain = [{ id: uid(), name: "1차수", teams: [1, 2, 3, 4].map((n) => ({ name: n + "조", companies: ["A사", "B사", "C사", "D사"] })) }];
-      msg = "'" + delName + "'를 삭제했어요. 새로운 1차수가 준비되었습니다";
-    }
-    const m = { ...meta, sessions: remain };
-    await saveMeta(m);
-    try { await window.storage.delete("sog2-data-" + delId); } catch (e) { /* 저장 데이터가 없던 경우 */ }
+    const next = await mutateMeta((m) => {
+      m.sessions = m.sessions.filter((x) => x.id !== delId);
+      if (m.sessions.length === 0) {
+        m.sessions = [{ id: uid(), name: "1차수", teams: [1, 2, 3, 4].map((n) => ({ name: n + "조", companies: ["A사", "B사", "C사", "D사"] })) }];
+      }
+      return m;
+    });
+    if (!next) return;
+    // 해당 차수의 기록·단가 문서도 정리
+    try {
+      const l1 = await window.storage.list("sog3-rec-" + delId + "-");
+      const l2 = await window.storage.list("sog3-price-" + delId + "-");
+      await Promise.all([...(l1.keys || []), ...(l2.keys || [])].map((k) => window.storage.delete(k)));
+      await window.storage.delete("sog2-data-" + delId); // 구버전 데이터도 정리
+    } catch (e) { }
     setConfirmDel(false);
-    setSid(remain[0].id);
-    flash(msg);
+    setSid(next.sessions[0].id);
+    flash("'" + delName + "'와 해당 차수의 모든 기록을 삭제했어요");
   };
   const addTeam = () => {
     if (teams.length >= 5) { flash("조는 최대 5개까지 구성할 수 있어요"); return; }
-    const s2 = clone(session); s2.teams.push({ name: (teams.length + 1) + "조", companies: ["A사", "B사", "C사"] });
-    saveMeta({ ...meta, sessions: meta.sessions.map((s) => (s.id === sid ? s2 : s)) });
+    mutateMeta((m) => {
+      const s2 = m.sessions.find((x) => x.id === sid); if (!s2 || s2.teams.length >= 5) return null;
+      s2.teams.push({ name: (s2.teams.length + 1) + "조", companies: ["A사", "B사", "C사"] });
+      return m;
+    }, "조를 추가했어요");
   };
-  // (관리자) 조 삭제 / 조별 회사 수 조정 (3~4개)
   const removeTeam = () => {
     if (teams.length <= 1) { flash("조는 최소 1개가 필요해요"); return; }
-    const s2 = clone(session); s2.teams.pop();
-    saveMeta({ ...meta, sessions: meta.sessions.map((s) => (s.id === sid ? s2 : s)) });
-    if (team >= s2.teams.length) { setTeam(0); setComp(0); }
+    mutateMeta((m) => {
+      const s2 = m.sessions.find((x) => x.id === sid); if (!s2 || s2.teams.length <= 1) return null;
+      s2.teams.pop(); return m;
+    }, "마지막 조를 삭제했어요");
+    if (team >= teams.length - 1) { setTeam(0); setComp(0); }
   };
   const setCompanyCount = (ti, n) => {
     if (n < 3 || n > 4) { flash("조당 회사는 3개 또는 4개로 구성할 수 있어요"); return; }
-    const s2 = clone(session); const t = s2.teams[ti];
-    while (t.companies.length < n) t.companies.push(String.fromCharCode(65 + t.companies.length) + "사");
-    while (t.companies.length > n) t.companies.pop();
-    saveMeta({ ...meta, sessions: meta.sessions.map((s) => (s.id === sid ? s2 : s)) });
+    mutateMeta((m) => {
+      const s2 = m.sessions.find((x) => x.id === sid); if (!s2) return null;
+      const t = s2.teams[ti];
+      while (t.companies.length < n) t.companies.push(String.fromCharCode(65 + t.companies.length) + "사");
+      while (t.companies.length > n) t.companies.pop();
+      return m;
+    });
     if (ti === team && comp >= n) setComp(0);
   };
-  // (학습자) 자기 회사명 변경
   const renameCompany = () => {
     const name = nameDraft.trim();
     if (!name) { flash("회사 이름을 입력해 주세요"); return; }
-    const s2 = clone(session); s2.teams[team].companies[comp] = name;
-    saveMeta({ ...meta, sessions: meta.sessions.map((s) => (s.id === sid ? s2 : s)) });
+    mutateMeta((m) => {
+      const s2 = m.sessions.find((x) => x.id === sid); if (!s2) return null;
+      s2.teams[team].companies[comp] = name; return m;
+    }, "회사명을 '" + name + "'(으)로 변경했어요");
     setRenaming(false);
-    flash("회사명을 '" + name + "'(으)로 변경했어요");
   };
 
   /* ---------- 전 회사 목록 & 누적 계산 ---------- */
@@ -318,7 +434,7 @@ export default function App() {
   const sumRange = (key, lo, hi) => {
     let s = 0, any = false;
     for (let t = lo; t <= hi; t++) {
-      const r = store.records[key + "|" + t];
+      const r = records[key + "|" + t];
       const v = turnValue(r, priceOf(t), t);
       if (v != null) { s += v; any = true; }
     }
@@ -333,8 +449,8 @@ export default function App() {
       "G1건설", "G1가동", "G1가점", "탄소거래수익", "탄소과징금", "이익소계A", "지출소계B", "합계"];
     const rows = [head];
     allCompanies.forEach((c) => {
-      for (let t = 1; t <= 28; t++) {
-        const r = store.records[c.key + "|" + t];
+      for (let t = 10; t <= 28; t++) {
+        const r = records[c.key + "|" + t];
         if (!r) continue;
         const pr = priceOf(t);
         let row = [session.name, c.team, c.name, t, t <= 10 ? "Game1" : t <= 19 ? "Game2" : "Game3"];
@@ -359,29 +475,31 @@ export default function App() {
     return (
       <div className="chips">
         {arr.map((t) => (
-          <button key={t} className={"chip" + (t === turn ? " chip-on" : "") + (t === 10 ? " chip-prac" : "")} onClick={() => setTurn(t)}>
-            {t}{t === 10 && <small>연습</small>}
-            {store.records[rkey(t)] && <span className="chip-dot" />}
+          <button key={t} className={"chip" + (t === turn ? " chip-on" : "")} onClick={() => setTurn(t)}>
+            {t}
+            {records[rkey(t)] && <span className="chip-dot" />}
           </button>
         ))}
       </div>
     );
   };
 
-  const segBar = (tableName) => (
+  const segBar = (aName, bName) => (
     <div className="seg">
-      <button className={"seg-btn" + (view === "input" ? " on" : "")} onClick={() => setView("input")}>입력 폼</button>
-      <button className={"seg-btn" + (view === "table" ? " on" : "")} onClick={() => setView("table")}>{tableName}</button>
+      <button className={"seg-btn" + (view === "input" ? " on" : "")} onClick={() => setView("input")}>{aName}</button>
+      <button className={"seg-btn" + (view === "table" ? " on" : "")} onClick={() => setView("table")}>{bName}</button>
     </div>
   );
   const formHead = (lo) => (
     <div className="form-head">
       <button className="btn ghost" onClick={copyPrevTurn} disabled={turn === lo}>↩ 이전 회기 불러오기</button>
-      <button className="btn primary" onClick={commitTurn}>{turn}회기 입력 완료 · 저장</button>
+      <button className={"btn primary" + (dirty ? " pulse" : "")} onClick={commitTurn}>
+        {turn}회기 입력 완료 · 저장{dirty && " ●"}
+      </button>
     </div>
   );
 
-  /* ---------- 이익단가표 패널 (Game 2·3) ---------- */
+  /* ---------- 이익단가표 패널 ---------- */
   const priceKeys = turn >= 20 ? G3_ITEMS : G2_ITEMS;
   const opened = priceLoaded(turn);
   const pricePanel = (
@@ -413,7 +531,7 @@ export default function App() {
                   </label>
                 ))}
               </div>
-              {turn <= 10 && <p className="dim small">기준 단가(10회기): 철근/형강 1 · 특수강 2 · 후판/열연 4 · 냉연 5 HB</p>}
+              {turn <= 10 && <p className="dim small">기준 단가(10회기): 철근/형강 1 · 특수강 2 · 후판/열연 4 · 냉연 5 HB · 단가는 차수 전체에 공통 적용됩니다</p>}
             </>
           )}
         </div>
@@ -421,64 +539,98 @@ export default function App() {
     </div>
   );
 
-  /* ---------- Game 2/3 형태의 이익 입력 폼 ---------- */
-  const g2c = calcG2(rec, price, turn);
-  const g3c = calcG3(rec, price, turn);
-  const profitForm = (isG3) => (
-    <>
-      {formHead(isG3 ? 20 : turn === 10 ? 10 : 11)}
-      {turn === 10 && <div className="banner">🎓 10회기는 이익 입력 <b>연습 회기</b>입니다. 점수·누적에 포함되지 않아요.</div>}
-      {pricePanel}
-      <div className="stp-grid">
-        {(isG3 ? G3_ITEMS : G2_ITEMS).map(({ k, label, step, grp }) => (
-          <Stepper key={k} label={label} sub={grp ? " · " + grp : ""} step={step} value={rec.q[k] || 0} onChange={(v) => updateQ(k, v)} />
-        ))}
-        {turn >= 16 && <Stepper label="미국법인 (×10 HB)" step={1} value={rec.us} onChange={(v) => updateRec({ us: v })} />}
-        <Stepper label="대출 갯수 (이자 ×2 HB)" step={1} value={rec.loan} onChange={(v) => updateRec({ loan: v })} />
-      </div>
+  /* ---------- 10회기 연습 준비 상태 ---------- */
+  const rec10 = records[rkey(10)];
+  const g1Done = !!(rec10 && calcG1(rec10.g1).total > 0);
+  const loadOperating = () => {
+    const g1 = (records[rkey(10)] || draft).g1;
+    const d = clone(draft);
+    d.q.rebar = (g1.eafO[0] || 0) + (g1.eafO[1] || 0);   // 철근+형강 가동
+    d.q.special = g1.eafO[2] || 0;                        // 특수강 가동
+    d.q.plate = (g1.bfO[0] || 0) + (g1.bfO[1] || 0);      // 후판+열연 가동
+    d.q.cold = g1.bfO[2] || 0;                            // 냉연 가동
+    setDraft(d); setDirty(true);
+    flash("10회기 가동 공정 갯수를 불러왔어요. 확인 후 '저장'을 눌러주세요");
+  };
 
-      {isG3 && !opened && (
-        <div className="warn">탄소배출권 거래 결과는 이 회기의 이익단가표를 <b>불러오거나 조정한 뒤</b>에 표시됩니다.</div>
-      )}
-      {isG3 && opened && (
-        <>
-          <div className={"carbon " + (g3c.carbonRaw >= 0 ? "carbon-pos" : "carbon-neg")}>
-            <div className="carbon-title">{g3c.carbonRaw >= 0 ? "탄소배출권 거래수익" : "탄소배출권 과징금"}</div>
-            <div className="carbon-amount"><HB v={g3c.carbonRaw} sign /> HB</div>
-            <div className="carbon-formula num">
-              {"{"}무상할당 {g3c.cc.alloc} − 고로공정(후판/열연+냉연) {fq(g3c.bfCnt)} × 8{"}"} × 거래액 {g3c.cc.price} HB
+  /* ---------- Game 2/3 이익 입력 폼 ---------- */
+  const g2c = calcG2(draft, price, turn);
+  const g3c = calcG3(draft, price, turn);
+  const profitForm = (isG3) => {
+    // 10회기 연습: 공정 점수 산정을 먼저 저장해야 열림 (요구사항 7)
+    if (turn === 10 && !isG3 && !g1Done) {
+      return (
+        <div className="banner">
+          🔒 10회기 이익 합산 연습은 <b>'공정 점수 산정'을 먼저 입력·저장한 뒤</b> 이용할 수 있어요.
+          <div className="form-head" style={{ marginTop: 10, marginBottom: 0 }}>
+            <button className="btn primary slim" onClick={() => setView("input")}>공정 점수 산정으로 이동</button>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <>
+        {formHead(isG3 ? 20 : turn === 10 ? 10 : 11)}
+        {turn === 10 && (
+          <div className="banner">
+            🎓 10회기는 이익 입력 <b>연습 회기</b>입니다. 점수·누적에 포함되지 않아요.
+            <div className="form-head" style={{ marginTop: 10, marginBottom: 0 }}>
+              <button className="btn ghost slim" onClick={loadOperating}>⚙ 10회기 가동 공정 갯수 불러오기</button>
             </div>
           </div>
-          {turn >= 26 && (
-            <div className="etcbox">
-              <label className="check-line">
-                <input type="checkbox" checked={rec.techExport} onChange={(e) => updateRec({ techExport: e.target.checked })} />
-                해외기술 수출 (체크 시 +10 HB · 26~28회기 매 회기 확인)
-              </label>
-              {turn === 28 && (
-                <div className="check-line">
-                  <span>R&D 인증카드 갯수 (×10 HB · 28회기 종료 후 최종 반영)</span>
-                  <Mini value={rec.rnd} onChange={(v) => updateRec({ rnd: v })} />
-                </div>
-              )}
+        )}
+        {pricePanel}
+        <div className="stp-grid">
+          {(isG3 ? G3_ITEMS : G2_ITEMS).map(({ k, label, step, grp }) => (
+            <Stepper key={k} label={label} sub={grp ? " · " + grp : ""} step={step} value={draft.q[k] || 0} onChange={(v) => editQ(k, v)} />
+          ))}
+          {turn >= 16 && <Stepper label="미국법인 (×10 HB)" step={1} value={draft.us} onChange={(v) => editDraft({ us: v })} />}
+          <Stepper label="대출 갯수 (이자 ×2 HB)" step={1} value={draft.loan} onChange={(v) => editDraft({ loan: v })} />
+        </div>
+
+        {isG3 && !opened && (
+          <div className="warn">탄소배출권 거래 결과는 이 회기의 이익단가표를 <b>불러오거나 조정한 뒤</b>에 표시됩니다.</div>
+        )}
+        {isG3 && opened && (
+          <>
+            <div className={"carbon " + (g3c.carbonRaw >= 0 ? "carbon-pos" : "carbon-neg")}>
+              <div className="carbon-title">{g3c.carbonRaw >= 0 ? "탄소배출권 거래수익" : "탄소배출권 과징금"}</div>
+              <div className="carbon-amount"><HB v={g3c.carbonRaw} sign /> HB</div>
+              <div className="carbon-formula num">
+                {"{"}무상할당 {g3c.cc.alloc} − 고로공정(후판/열연+냉연) {fq(g3c.bfCnt)} × 8{"}"} × 거래액 {g3c.cc.price} HB
+              </div>
             </div>
-          )}
-        </>
-      )}
+            {turn >= 26 && (
+              <div className="etcbox">
+                <label className="check-line">
+                  <input type="checkbox" checked={draft.techExport} onChange={(e) => editDraft({ techExport: e.target.checked })} />
+                  해외기술 수출 (체크 시 +10 HB · 26~28회기 매 회기 확인)
+                </label>
+                {turn === 28 && (
+                  <div className="check-line">
+                    <span>R&D 인증카드 갯수 (×10 HB · 28회기 종료 후 최종 반영)</span>
+                    <Mini value={draft.rnd} onChange={(v) => editDraft({ rnd: v })} />
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        )}
 
-      <div className="total-bar">
-        {isG3
-          ? <span className="num">이익소계 A {hb(g3c.A)} − 지출소계 B {hb(g3c.B)} <em>(과징금 {hb(g3c.fine)} + 이자 {hb(g3c.interest)})</em></span>
-          : <span className="num">이익소계 A {hb(g2c.A)} − 대출이자 B {hb(g2c.B)}</span>}
-        <strong className="molten num">{hb(isG3 ? g3c.total : g2c.total)} HB</strong>
-      </div>
-    </>
-  );
+        <div className="total-bar">
+          {isG3
+            ? <span className="num">이익소계 A {hb(g3c.A)} − 지출소계 B {hb(g3c.B)} <em>(과징금 {hb(g3c.fine)} + 이자 {hb(g3c.interest)})</em></span>
+            : <span className="num">이익소계 A {hb(g2c.A)} − 대출이자 B {hb(g2c.B)}</span>}
+          <strong className="molten num">{hb(isG3 ? g3c.total : g2c.total)} HB</strong>
+        </div>
+        {dirty && <p className="dirty-note">● 저장되지 않은 변경사항이 있어요. 위의 주황색 '저장' 버튼을 눌러야 기록됩니다.</p>}
+      </>
+    );
+  };
 
-  /* ---------- 이익 정산표 : 회기가 행(가로형 표) ---------- */
+  /* ---------- 이익 정산표 ---------- */
   const settleG2 = () => {
     const turns = []; for (let t = 10; t <= 19; t++) turns.push(t);
-    const blocks = BLOCKS_G2;
     return (
       <div className="tbl-wrap">
         <div className="tbl-title num">{teams[team].name} {companies[comp]} · Game 2 이익 정산표 <span className="dim">(단위: HB)</span></div>
@@ -490,7 +642,7 @@ export default function App() {
           </tr></thead>
           <tbody>
             {turns.map((t) => {
-              const r = store.records[rkey(t)];
+              const r = records[rkey(t)];
               const c = r ? calcG2(r, priceOf(t), t) : null;
               return (
                 <tr key={t} className={t === 10 ? "row-prac" : ""}>
@@ -503,16 +655,13 @@ export default function App() {
                 </tr>
               );
             })}
-            {blocks.map(([lo, hi]) => {
-              const s = sumRange(ck, lo, hi);
-              return (
-                <tr key={lo} className="row-block">
-                  <td className="stick">{lo}~{hi} 누적</td>
-                  <td colSpan={G2_ITEMS.length + 3} className="dim">구간 누적이익</td>
-                  <td><b><HB v={s} /></b></td>
-                </tr>
-              );
-            })}
+            {BLOCKS_G2.map(([lo, hi]) => (
+              <tr key={lo} className="row-block">
+                <td className="stick">{lo}~{hi} 누적</td>
+                <td colSpan={G2_ITEMS.length + 3} className="dim">구간 누적이익</td>
+                <td><b><HB v={sumRange(ck, lo, hi)} /></b></td>
+              </tr>
+            ))}
             <tr className="row-total">
               <td className="stick">Game 2 합계</td>
               <td colSpan={G2_ITEMS.length + 3} className="dim">11~19회기 누적이익 (10회기 연습 제외)</td>
@@ -528,8 +677,8 @@ export default function App() {
     const turns = []; for (let t = 20; t <= 28; t++) turns.push(t);
     const notes = [];
     turns.forEach((t) => {
-      const r = store.records[rkey(t)];
-      if (!r || !priceLoaded(t)) return;   // 진행(단가표 공개)된 회기만 주석 노출
+      const r = records[rkey(t)];
+      if (!r || !priceLoaded(t)) return;
       const c = calcG3(r, priceOf(t), t);
       notes.push(
         <li key={"c" + t} className="num">
@@ -539,7 +688,6 @@ export default function App() {
       if (c.exportP) notes.push(<li key={"e" + t} className="num">{t}회기 기타활동수익: 해외기술 수출 +10 HB</li>);
       if (c.rndP) notes.push(<li key={"r" + t} className="num">{t}회기 기타활동수익: R&D 인증카드 {r.rnd}장 × 10 = +{hb(c.rndP)} HB (28회기 종료 후 최종 반영)</li>);
     });
-    // 무상할당액·거래액은 해당 구간의 단가표가 한 번이라도 열린 뒤에만 공개
     const revealed = BLOCKS_G3.filter(([lo, hi]) => {
       for (let t = lo; t <= hi; t++) if (priceLoaded(t)) return true;
       return false;
@@ -557,7 +705,7 @@ export default function App() {
             </tr></thead>
             <tbody>
               {turns.map((t) => {
-                const r = store.records[rkey(t)];
+                const r = records[rkey(t)];
                 const c = r ? calcG3(r, priceOf(t), t) : null;
                 return (
                   <tr key={t}>
@@ -569,7 +717,7 @@ export default function App() {
                     <td>{c ? <b><HB v={c.A} /></b> : <span className="dim">–</span>}</td>
                     <td>{c ? <HB v={c.interest} /> : <span className="dim">–</span>}</td>
                     <td>{c ? <HB v={c.fine} /> : <span className="dim">–</span>}</td>
-                    <td>{c ? <HB v={c.B} /> : <span className="dim">–</span>}</td>
+                    <td>{c ? <b><HB v={c.B} /></b> : <span className="dim">–</span>}</td>
                     <td>{c ? <b><HB v={c.total} /></b> : <span className="dim">–</span>}</td>
                   </tr>
                 );
@@ -605,25 +753,17 @@ export default function App() {
     );
   };
 
-  /* ---------- 공통 집계 ---------- */
-  const buildRows = () => allCompanies.map((c) => ({
-    ...c,
-    g1: (() => { const r = store.records[c.key + "|10"]; return r ? calcG1(r.g1).total : null; })(),
-    b1: sumRange(c.key, 11, 13), b2: sumRange(c.key, 14, 16), b3: sumRange(c.key, 17, 19),
-    g2: sumRange(c.key, 11, 19),
-    b4: sumRange(c.key, 20, 22), b5: sumRange(c.key, 23, 25), b6: sumRange(c.key, 26, 28),
-    g3: sumRange(c.key, 20, 28),
-    fin: sumRange(c.key, 11, 28),
-  }));
-
-  /* ---------- (학습자) 순위 탭 : 회기별 순위만 공개 ---------- */
+  /* ---------- (학습자) 순위 탭: 회기별 순위만 ---------- */
   const rankTab = () => {
-    const perTurn = allCompanies.map((c) => ({ ...c, v: turnValue(store.records[c.key + "|" + rankTurn], priceOf(rankTurn), rankTurn) }))
+    const perTurn = allCompanies.map((c) => ({ ...c, v: turnValue(records[c.key + "|" + rankTurn], priceOf(rankTurn), rankTurn) }))
       .filter((r) => r.v != null).sort((a, b) => b.v - a.v);
     const rankTurns = []; for (let t = 11; t <= 28; t++) rankTurns.push(t);
     return (
       <>
-        <h2 className="sec" style={{ marginTop: 0 }}>회기별 이익 순위 <span className="dim">(전체 회사 · HB)</span></h2>
+        <div className="rank-head">
+          <h2>회기별 이익 순위 <span className="dim">(전체 회사 · HB)</span></h2>
+          <button className="btn ghost slim" onClick={() => refreshData()}>{refreshing ? "⏳ 불러오는 중…" : "↻ 최신 데이터"}</button>
+        </div>
         <div className="chips">
           {rankTurns.map((t) => <button key={t} className={"chip" + (t === rankTurn ? " chip-on" : "")} onClick={() => setRankTurn(t)}>{t}</button>)}
         </div>
@@ -652,14 +792,22 @@ export default function App() {
             <p className="dim small" style={{ margin: "6px 0 10px" }}>진행자 전용 화면입니다. 비밀번호를 입력하세요. (최초 비밀번호: 0000)</p>
             <input className="pin-input" type="password" inputMode="numeric" placeholder="비밀번호" value={pinInput}
               onChange={(e) => setPinInput(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter") { if (pinInput === meta.adminPin) { setAdmin(true); setPinInput(""); } else flash("비밀번호가 일치하지 않아요"); } }} />
+              onKeyDown={(e) => { if (e.key === "Enter") { if (pinInput === meta.adminPin) { setAdminState(true); setPinInput(""); } else flash("비밀번호가 일치하지 않아요"); } }} />
             <button className="btn primary" style={{ width: "100%", marginTop: 8 }}
-              onClick={() => { if (pinInput === meta.adminPin) { setAdmin(true); setPinInput(""); } else flash("비밀번호가 일치하지 않아요"); }}>입장</button>
+              onClick={() => { if (pinInput === meta.adminPin) { setAdminState(true); setPinInput(""); } else flash("비밀번호가 일치하지 않아요"); }}>입장</button>
           </div>
         </div>
       );
     }
-    const rows = buildRows();
+    const rows = allCompanies.map((c) => ({
+      ...c,
+      g1: (() => { const r = records[c.key + "|10"]; return r ? calcG1(r.g1).total : null; })(),
+      b1: sumRange(c.key, 11, 13), b2: sumRange(c.key, 14, 16), b3: sumRange(c.key, 17, 19),
+      g2: sumRange(c.key, 11, 19),
+      b4: sumRange(c.key, 20, 22), b5: sumRange(c.key, 23, 25), b6: sumRange(c.key, 26, 28),
+      g3: sumRange(c.key, 20, 28),
+      fin: sumRange(c.key, 11, 28),
+    }));
     const finalRows = [...rows].sort((a, b) => (b.fin ?? -1e9) - (a.fin ?? -1e9));
     const g1Rows = [...rows].sort((a, b) => (b.g1 ?? -1e9) - (a.g1 ?? -1e9));
     const g2Rows = [...rows].sort((a, b) => (b.g2 ?? -1e9) - (a.g2 ?? -1e9));
@@ -674,9 +822,10 @@ export default function App() {
       <>
         <div className="rank-head">
           <h2>⚙ 관리자 페이지 <span className="dim">({session.name})</span></h2>
-          <div style={{ display: "flex", gap: 6 }}>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button className="btn ghost slim" onClick={() => refreshData()}>{refreshing ? "⏳ 불러오는 중…" : "↻ 데이터 새로고침"}</button>
             <button className="btn primary slim" onClick={downloadCSV}>원본 데이터 CSV 다운로드</button>
-            <button className="btn ghost slim" onClick={() => setAdmin(false)}>잠금</button>
+            <button className="btn ghost slim" onClick={() => setAdminState(false)}>잠금</button>
           </div>
         </div>
 
@@ -773,20 +922,21 @@ export default function App() {
           <input className="pin-input" type="password" inputMode="numeric" placeholder="새 비밀번호" value={pinInput} onChange={(e) => setPinInput(e.target.value)} style={{ flex: 1 }} />
           <button className="btn ghost slim" onClick={() => {
             if (pinInput.trim().length < 4) { flash("4자리 이상으로 정해 주세요"); return; }
-            saveMeta({ ...meta, adminPin: pinInput.trim() }); setPinInput(""); flash("비밀번호를 변경했어요");
+            mutateMeta((m) => { m.adminPin = pinInput.trim(); return m; }, "비밀번호를 변경했어요");
+            setPinInput("");
           }}>변경</button>
         </div>
-        <p className="hint">모든 차수의 데이터는 자동 저장되며, 차수를 바꿔도 이전 기록이 유지됩니다.</p>
+        <p className="hint">모든 차수의 데이터는 자동 저장되며, 차수를 바꿔도 이전 기록이 유지됩니다. 학습자들이 입력한 최신 데이터를 보려면 '↻ 데이터 새로고침'을 눌러주세요.</p>
       </>
     );
   };
 
   /* ---------- Game 1 입력 폼 ---------- */
-  const g1c = calcG1(rec.g1);
+  const g1c = calcG1(draft.g1);
   const g1Form = (
     <>
       <div className="form-head">
-        <button className="btn primary" onClick={commitTurn}>10회기 공정 입력 완료 · 저장</button>
+        <button className={"btn primary" + (dirty ? " pulse" : "")} onClick={commitTurn}>10회기 공정 입력 완료 · 저장{dirty && " ●"}</button>
       </div>
       <div className="banner">🏗 Game 1 점수는 <b>10회기의 공정 현황</b>(건설/가동/포트폴리오)을 기준으로 산정됩니다.</div>
       <div className="two-col">
@@ -802,8 +952,8 @@ export default function App() {
                 {steps.map((s, i) => (
                   <tr key={s}>
                     <td>{s}</td>
-                    <td><Mini value={rec.g1[bK][i]} onChange={(v) => updateG1(bK, i, v)} /></td>
-                    <td><Mini value={rec.g1[oK][i]} max={rec.g1[bK][i]} onChange={(v) => updateG1(oK, i, v)} /></td>
+                    <td><Mini value={draft.g1[bK][i]} onChange={(v) => editG1(bK, i, v)} /></td>
+                    <td><Mini value={draft.g1[oK][i]} max={draft.g1[bK][i]} onChange={(v) => editG1(oK, i, v)} /></td>
                   </tr>
                 ))}
               </tbody>
@@ -816,6 +966,7 @@ export default function App() {
         <span>건설 {g1c.built} ＋ 가동 {g1c.oper} ＋ 가점 {g1c.bonus}</span>
         <strong className="molten">{g1c.total}점</strong>
       </div>
+      {dirty && <p className="dirty-note">● 저장되지 않은 변경사항이 있어요. 위의 주황색 '저장' 버튼을 눌러야 기록됩니다.</p>}
     </>
   );
 
@@ -826,6 +977,7 @@ export default function App() {
       <header className="top">
         <div className="brand"><span className="brand-mark">◢</span> STEEL ODYSSEY <span className="brand-sub">단위: HB</span></div>
         <div className="top-ctrl">
+          <button className="minib" onClick={() => refreshData()} title="다른 사람이 입력한 최신 데이터 불러오기">{refreshing ? "⏳" : "↻"}</button>
           <select value={sid} onChange={(e) => setSid(e.target.value)}>
             {meta.sessions.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
           </select>
@@ -849,7 +1001,7 @@ export default function App() {
       )}
 
       <nav className="tabs">
-        {[["g1", "Game 1", "1~10회기"], ["g2", "Game 2", "11~19회기"], ["g3", "Game 3", "20~28회기"], ["rank", "순위", "회기별"], ["adm", "관리자", "🔒"]].map(([k, n, s]) => (
+        {[["g1", "Game 1", "10회기"], ["g2", "Game 2", "11~19회기"], ["g3", "Game 3", "20~28회기"], ["rank", "순위", "회기별"], ["adm", "관리자", "🔒"]].map(([k, n, s]) => (
           <button key={k} className={"tab" + (tab === k ? " tab-on" : "")} onClick={() => setTabGo(k)}><span>{n}</span>{s && <small>{s}</small>}</button>
         ))}
       </nav>
@@ -862,8 +1014,8 @@ export default function App() {
           </div>
           {view === "input" ? g1Form : profitForm(false)}
         </>}
-        {tab === "g2" && <>{turnChips(11, 19)}{segBar("이익 정산표")}{view === "input" ? profitForm(false) : settleG2()}</>}
-        {tab === "g3" && <>{turnChips(20, 28)}{segBar("이익 정산표")}{view === "input" ? profitForm(true) : settleG3()}</>}
+        {tab === "g2" && <>{turnChips(11, 19)}{segBar("입력 폼", "이익 정산표")}{view === "input" ? profitForm(false) : settleG2()}</>}
+        {tab === "g3" && <>{turnChips(20, 28)}{segBar("입력 폼", "이익 정산표")}{view === "input" ? profitForm(true) : settleG3()}</>}
         {tab === "rank" && rankTab()}
         {tab === "adm" && adminTab()}
       </main>
@@ -909,14 +1061,13 @@ const CSS = `
   display:flex;flex-direction:column;align-items:center}
 .chip small{font-size:9px;font-weight:400}
 .chip-on{background:var(--steel);color:#fff;border-color:var(--steel)}
-.chip-prac{border-style:dashed}
 .chip-dot{position:absolute;top:4px;right:5px;width:6px;height:6px;border-radius:50%;background:var(--molten)}
 
 .seg{display:flex;background:#dde3e9;border-radius:10px;padding:3px;margin-bottom:10px}
 .seg-btn{flex:1;padding:8px;border:none;border-radius:8px;background:none;font-weight:700;color:var(--steel-2);cursor:pointer}
 .seg-btn.on{background:var(--panel);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.12)}
 
-.form-head{display:flex;gap:8px;margin-bottom:10px}
+.form-head{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap}
 .btn{flex:1;padding:12px;border-radius:10px;font-weight:800;font-size:14px;cursor:pointer;border:1px solid var(--line)}
 .btn.slim{flex:none;padding:9px 14px;font-size:13px}
 .btn.ghost{background:var(--panel);color:var(--steel)}
@@ -926,7 +1077,9 @@ const CSS = `
 .btn.danger{background:#fff;color:var(--neg);border-color:#f0c4c4}
 .btn.danger:active{background:#fdefef}
 .btn.danger:disabled{opacity:.4}
+.pulse{box-shadow:0 0 0 3px rgba(232,89,12,.25)}
 .del-confirm{background:#fdefef;border:1px solid #f0c4c4;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:13px;color:#7a1f1f}
+.dirty-note{margin-top:8px;font-size:12px;color:var(--molten);font-weight:700}
 
 .banner{background:#eef4ff;border:1px solid #b9cdf0;color:#2c4a80;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:13px}
 
@@ -1008,6 +1161,9 @@ const CSS = `
 .notes ul{margin:6px 0 0 16px;display:flex;flex-direction:column;gap:3px}
 
 .rank-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap}
+.rank-head h2,.sec{font-size:15px}
+.sec{margin:16px 0 8px}
+.hint{margin-top:10px;font-size:12px;color:var(--steel-2)}
 
 .lock{color:#c22f2f;font-size:12px;font-weight:700}
 .rename-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:#fff7e8;border-bottom:1px solid #eadfc8;
@@ -1017,9 +1173,6 @@ const CSS = `
 .pin-card{max-width:320px;width:100%}
 .pin-input{padding:10px;border:1px solid var(--line);border-radius:10px;font-size:16px;width:100%;
   font-variant-numeric:tabular-nums;letter-spacing:.2em}
-.rank-head h2,.sec{font-size:15px}
-.sec{margin:16px 0 8px}
-.hint{margin-top:10px;font-size:12px;color:var(--steel-2)}
 
 .toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ink);color:#fff;
   padding:10px 18px;border-radius:24px;font-size:13px;box-shadow:0 4px 16px rgba(0,0,0,.3);z-index:99;white-space:nowrap}

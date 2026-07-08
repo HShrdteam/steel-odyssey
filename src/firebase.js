@@ -53,6 +53,21 @@ window.storage = {
     } catch (e) {
       return { keys: [] };
     }
+  },
+  // 지정 접두어로 시작하는 모든 키의 값을 한 번에 가져오기 (key -> value 맵)
+  async getAll(prefix = "") {
+    try {
+      const snap = await getDocs(collection(db, COL));
+      const out = {};
+      snap.docs.forEach(d => {
+        const k = decodeKey(d.id);
+        if (k.startsWith(prefix)) out[k] = d.data().value;
+      });
+      return out;
+    } catch (e) {
+      console.error("storage.getAll error", e);
+      return {};
+    }
   }
 };
 
