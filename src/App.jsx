@@ -333,7 +333,11 @@ export default function App() {
       setPrices({ ...prices, [turn]: row });
       window.storage.set("sog3-price-" + sid + "-" + turn, JSON.stringify(row)).catch(() => { });
     }
-    flash((turn - 1) + "회기 데이터를 불러왔어요. 수정 후 반드시 '저장'을 눌러주세요");
+    if (turn === 20) {
+      flash("19회기(Game 2) 공정을 불러왔어요. Hy-Arc·H2-DRI-EAF 계열은 새로 입력하세요");
+    } else {
+      flash((turn - 1) + "회기 데이터를 불러왔어요. 수정 후 반드시 '저장'을 눌러주세요");
+    }
   };
 
   /* ---------- 이익단가표 (차수 공용 · 즉시 저장) ---------- */
@@ -570,7 +574,7 @@ export default function App() {
     }
     return (
       <>
-        {formHead(isG3 ? 20 : turn === 10 ? 10 : 11)}
+        {formHead(isG3 ? 0 : turn === 10 ? 10 : 11)}
         {turn === 10 && (
           <div className="banner">
             🎓 10회기는 이익 입력 <b>연습 회기</b>입니다. 점수·누적에 포함되지 않아요.
@@ -1108,7 +1112,7 @@ const CSS = `
   font-size:17px;font-weight:800;color:var(--steel);cursor:pointer}
 .mini-stp b{min-width:20px;text-align:center;font-size:16px;font-variant-numeric:tabular-nums}
 
-.stp-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px}
+.stp-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px}
 .stp{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:8px 10px}
 .stp-label{font-size:12px;color:var(--steel-2);font-weight:700;margin-bottom:6px}
 .stp-label em{font-style:normal;font-weight:400}
@@ -1178,4 +1182,61 @@ const CSS = `
   padding:10px 18px;border-radius:24px;font-size:13px;box-shadow:0 4px 16px rgba(0,0,0,.3);z-index:99;white-space:nowrap}
 @media(prefers-reduced-motion:no-preference){.toast{animation:pop .2s ease}}
 @keyframes pop{from{opacity:0;transform:translateX(-50%) translateY(8px)}to{opacity:1;transform:translateX(-50%)}}
+
+/* ===== 모바일 가로 모드: 화면 높이가 낮을 때 스크롤 최소화용 압축 레이아웃 ===== */
+@media (orientation: landscape) and (max-height: 540px){
+  .shell{font-size:13px}
+  .top{padding:5px 10px;gap:6px}
+  .brand{font-size:12px;letter-spacing:.05em} .brand-sub{display:none}
+  .top-ctrl select{padding:5px 8px;font-size:12px}
+  .minib{padding:5px 8px;font-size:12px}
+  .rename-bar{padding:6px 10px}
+  .tabs .tab{padding:5px 2px;font-size:12px;border-bottom-width:2px}
+  .tab small{display:none}
+  .body{padding:8px 10px}
+  .chips{padding-bottom:4px;gap:4px}
+  .chip{min-width:38px;padding:5px 2px;font-size:12px;border-radius:8px}
+  .seg{margin-bottom:6px;padding:2px}
+  .seg-btn{padding:6px;font-size:12px}
+  .form-head{margin-bottom:6px;gap:6px}
+  .btn{padding:8px;font-size:13px;border-radius:8px}
+  .btn.slim{padding:7px 11px;font-size:12px}
+  .banner{padding:6px 10px;margin-bottom:6px;font-size:12px;border-radius:8px}
+  .pricebox{margin-bottom:6px;border-radius:8px}
+  .pricebox-head{padding:6px 10px;font-size:12px}
+  .pricebox-body{padding:8px 10px}
+  .price-grid{grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:6px}
+  .price-grid input{padding:5px;font-size:13px}
+  .stp-grid{grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:6px}
+  .stp{padding:5px 8px;border-radius:8px}
+  .stp-label{font-size:10.5px;margin-bottom:2px}
+  .stp-row{gap:6px}
+  .stp-btn{width:32px;height:32px;font-size:16px;border-radius:8px}
+  .stp-val{font-size:15px}
+  .stp-fq{display:none}
+  .total-bar{padding:7px 12px;margin-top:8px;font-size:12px;border-radius:8px}
+  .total-bar .molten{font-size:17px}
+  .dirty-note{margin-top:5px;font-size:11px}
+  .warn{padding:6px 9px;margin-top:6px;font-size:12px}
+  .carbon{padding:7px 10px;margin-top:8px;border-radius:8px}
+  .carbon-amount{font-size:17px}
+  .carbon-formula{font-size:11px}
+  .etcbox{padding:6px 10px;margin-top:6px;border-radius:8px}
+  .check-line{padding:4px 0;font-size:12px}
+  .two-col{grid-template-columns:1fr 1fr;gap:6px}
+  .card{padding:8px;border-radius:8px}
+  .card h3{font-size:12.5px;margin-bottom:4px}
+  .check-tbl th,.check-tbl td{padding:4px 3px;font-size:12px}
+  .mini-stp{gap:5px}
+  .mini-stp button{width:27px;height:27px;font-size:14px;border-radius:6px}
+  .mini-stp b{font-size:14px}
+  .small{font-size:10.5px;margin-top:3px}
+  .tbl th,.tbl td{padding:5px 7px;font-size:11px}
+  .tbl-title{padding:6px 10px;font-size:12px}
+  .rank-head{margin-bottom:6px}
+  .rank-head h2,.sec{font-size:13px}
+  .sec{margin:10px 0 6px}
+  .notes{padding:7px 10px;font-size:11px}
+  .toast{bottom:10px;padding:7px 14px;font-size:12px}
+}
 `;
